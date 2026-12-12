@@ -4,12 +4,14 @@ import com.hinnka.mycamera.ui.prefs.rememberUserPreferencesRepository
 import com.hinnka.mycamera.ui.prefs.preferenceValue
 import com.hinnka.mycamera.data.ContentRepository
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -19,6 +21,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -43,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -207,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         ContentRepository.getInstance(this).userPreferencesRepository
     }
     private val galleryViewModel: GalleryViewModel by viewModels()
+    private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
 
     private val permissions =
         arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
@@ -215,6 +221,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingRoute by mutableStateOf<String?>(null)
     private var pendingLutImportUris by mutableStateOf<List<Uri>>(emptyList())
     private var externalGalleryReviewReturnToCaller by mutableStateOf(false)
+
+    /** True while the activity may be shown over the keyguard (secure camera launch). */
+    private var secureCameraLaunch by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -396,7 +405,9 @@ class MainActivity : AppCompatActivity() {
                                     onExternalGalleryReviewBack = {
                                         externalGalleryReviewReturnToCaller = false
                                         finish()
-                                    }
+                                    },
+                                    isSecureCameraLocked = secureCameraLaunch,
+                                    runWhenUnlocked = ::runWhenUnlocked
                                 )
                             }
                         } else {
@@ -439,7 +450,36 @@ class MainActivity : AppCompatActivity() {
         handleIntent(intent)
     }
 
+    private fun applySecureCameraLaunch(intent: Intent?) {
+        val secure = intent?.action == MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+        secureCameraLaunch = secure
+        setShowWhenLocked(secure)
+        setTurnScreenOn(secure)
+    }
+
+    /**
+     * Runs [action] once the device is unlocked. Leaving the camera always ends the secure
+     * session, so that no other screen can be shown over the keyguard if the device locks again.
+     */
+    private fun runWhenUnlocked(action: () -> Unit) {
+        if (secureCameraLaunch && keyguardManager.isKeyguardLocked) {
+            keyguardManager.requestDismissKeyguard(
+                this,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        applySecureCameraLaunch(null)
+                        action()
+                    }
+                }
+            )
+        } else {
+            if (secureCameraLaunch) applySecureCameraLaunch(null)
+            action()
+        }
+    }
+
     private fun handleIntent(intent: Intent?) {
+        applySecureCameraLaunch(intent)
         intent ?: return
         val lutImportUris = getExternalLutImportUris(intent)
         if (lutImportUris.isNotEmpty()) {
@@ -675,8 +715,12 @@ fun NavigationHost(
     pendingLutImportUris: List<Uri> = emptyList(),
     onLutImportHandled: () -> Unit = {},
     externalGalleryReviewReturnToCaller: Boolean = false,
-    onExternalGalleryReviewBack: () -> Unit = {}
+    onExternalGalleryReviewBack: () -> Unit = {},
+    isSecureCameraLocked: Boolean = false,
+    runWhenUnlocked: (() -> Unit) -> Unit = { it() }
 ) {
+    val secureCameraLocked by rememberUpdatedState(isSecureCameraLocked)
+    val currentRunWhenUnlocked by rememberUpdatedState(runWhenUnlocked)
     val context = LocalContext.current
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -699,8 +743,16 @@ fun NavigationHost(
 
     androidx.compose.runtime.LaunchedEffect(pendingRoute) {
         pendingRoute?.let {
-            navController.navigate(it)
-            onRouteHandled()
+            currentRunWhenUnlocked {
+                navController.navigate(it)
+                onRouteHandled()
+            }
+        }
+    }
+    // The activity is singleTask: a secure launch may find it on the gallery or another screen.
+    LaunchedEffect(secureCameraLocked) {
+        if (secureCameraLocked) {
+            navController.popBackStack(Routes.CAMERA, inclusive = false)
         }
     }
     BackHandler(
@@ -727,14 +779,25 @@ fun NavigationHost(
                 slideOutHorizontally(targetOffsetX = { -it }) + fadeOut()
             },
             popEnterTransition = {
-                slideInHorizontally(initialOffsetX = { -it }) + fadeIn()
+                if (secureCameraLocked) {
+                    EnterTransition.None
+                } else {
+                    slideInHorizontally(initialOffsetX = { -it }) + fadeIn()
+                }
             },
             popExitTransition = {
-                slideOutHorizontally(targetOffsetX = { it }) + fadeOut()
+                if (secureCameraLocked) {
+                    ExitTransition.None
+                } else {
+                    slideOutHorizontally(targetOffsetX = { it }) + fadeOut()
+                }
             }
         ) {
             composable(Routes.CAMERA) {
-                if (cameraViewModel.isExpanded) {
+                val navigateUnlocked: (String) -> Unit = { route ->
+                    currentRunWhenUnlocked { navController.navigate(route) }
+                }
+                if (cameraViewModel.isExpanded && !secureCameraLocked) {
                     Row {
                         CameraScreen(
                             viewModel = cameraViewModel,
@@ -750,16 +813,16 @@ fun NavigationHost(
                                     }
                                 if (pendingId != null) {
                                     galleryViewModel.setCurrentPhotoById(pendingId)
-                                    navController.navigate(Routes.photoDetail(photoId = pendingId))
+                                    navigateUnlocked(Routes.photoDetail(photoId = pendingId))
                                 } else {
-                                    navController.navigate(Routes.GALLERY)
+                                    navigateUnlocked(Routes.GALLERY)
                                 }
                             },
                             onSettingsClick = {
-                                navController.navigate(Routes.SETTINGS)
+                                navigateUnlocked(Routes.SETTINGS)
                             },
                             onFilterManagementClick = { lutId ->
-                                navController.navigate(
+                                navigateUnlocked(
                                     Routes.filterManagement(
                                         locateLutId = lutId,
                                         videoLut = cameraViewModel.state.value.captureMode ==
@@ -769,16 +832,16 @@ fun NavigationHost(
                                 )
                             },
                             onFrameManagementClick = {
-                                navController.navigate(Routes.FRAME_MANAGEMENT)
+                                navigateUnlocked(Routes.FRAME_MANAGEMENT)
                             },
                             onToolboxClick = {
-                                navController.navigate(Routes.TOOLBOX)
+                                navigateUnlocked(Routes.TOOLBOX)
                             },
                             onPresetEditClick = { id ->
-                                navController.navigate(Routes.presetEditor(id))
+                                navigateUnlocked(Routes.presetEditor(id))
                             },
                             onPresetManagementClick = {
-                                navController.navigate(Routes.PRESET_MANAGEMENT)
+                                navigateUnlocked(Routes.PRESET_MANAGEMENT)
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -786,10 +849,10 @@ fun NavigationHost(
                             viewModel = galleryViewModel,
                             isExpanded = true,
                             onEdit = {
-                                navController.navigate(Routes.PHOTO_EDIT)
+                                navigateUnlocked(Routes.PHOTO_EDIT)
                             },
                             onViewBurst = { photoId ->
-                                navController.navigate(Routes.burstDetail(photoId))
+                                navigateUnlocked(Routes.burstDetail(photoId))
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -810,19 +873,19 @@ fun NavigationHost(
                             val latestPhoto = galleryViewModel.latestPhoto.value
                             if (pendingId != null) {
                                 galleryViewModel.setCurrentPhotoById(pendingId)
-                                navController.navigate(Routes.photoDetail(photoId = pendingId))
+                                navigateUnlocked(Routes.photoDetail(photoId = pendingId))
                             } else if (latestPhoto != null && System.currentTimeMillis() - latestPhoto.dateAdded < 3 * 60 * 1000) {
                                 galleryViewModel.setCurrentPhotoById(latestPhoto.id)
-                                navController.navigate(Routes.photoDetail(photoId = latestPhoto.id))
+                                navigateUnlocked(Routes.photoDetail(photoId = latestPhoto.id))
                             } else {
-                                navController.navigate(Routes.GALLERY)
+                                navigateUnlocked(Routes.GALLERY)
                             }
                         },
                         onSettingsClick = {
-                            navController.navigate(Routes.SETTINGS)
+                            navigateUnlocked(Routes.SETTINGS)
                         },
                         onFilterManagementClick = { lutId ->
-                            navController.navigate(
+                            navigateUnlocked(
                                 Routes.filterManagement(
                                     locateLutId = lutId,
                                     videoLut = cameraViewModel.state.value.captureMode ==
@@ -832,16 +895,16 @@ fun NavigationHost(
                             )
                         },
                         onFrameManagementClick = {
-                            navController.navigate(Routes.FRAME_MANAGEMENT)
+                            navigateUnlocked(Routes.FRAME_MANAGEMENT)
                         },
                         onToolboxClick = {
-                            navController.navigate(Routes.TOOLBOX)
+                            navigateUnlocked(Routes.TOOLBOX)
                         },
                         onPresetEditClick = { id ->
-                            navController.navigate(Routes.presetEditor(id))
+                            navigateUnlocked(Routes.presetEditor(id))
                         },
                         onPresetManagementClick = {
-                            navController.navigate(Routes.PRESET_MANAGEMENT)
+                            navigateUnlocked(Routes.PRESET_MANAGEMENT)
                         },
                     )
                 }
@@ -1142,6 +1205,14 @@ fun NavigationHost(
                     }
                 )
             }
+        }
+        // Hide whatever screen was open until the pop to the camera has taken effect.
+        if (secureCameraLocked && currentRoute != null && currentRoute != Routes.CAMERA) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            )
         }
     }
 }
